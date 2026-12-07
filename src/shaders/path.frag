@@ -1,6 +1,7 @@
 #version 300 es
 precision highp float;
 
+// Premultiplied RGBA line color.
 uniform vec4 u_color;
 
 in float v_side;
@@ -18,6 +19,5 @@ void main() {
     float alpha = 1.0 - smoothstep(1.0 - aa, 1.0, d);
     // Premultiplied, to match the surface and the ONE/ONE_MINUS_SRC_ALPHA
     // blend, so translucent paths over a translucent background stay correct.
-    float a = u_color.a * alpha;
-    out_color = vec4(u_color.rgb * a, a);
+    out_color = u_color * alpha;
 }

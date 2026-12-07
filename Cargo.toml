@@ -5,14 +5,14 @@ edition = "2024"
 rust-version = "1.88"
 description = "Instant screen zoom, pan, spotlight and annotation overlay for wlroots-based Wayland compositors"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/OWNER/ain"
+repository = "https://github.com/valonsodev/ain"
 readme = "README.md"
 keywords = ["wayland", "wlroots", "zoom", "screenshot", "annotation"]
 categories = ["command-line-utilities", "graphics", "multimedia::images"]
 include = ["/src", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [dependencies]
-smithay-client-toolkit = "0.20"
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["xkbcommon"] }
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-egl = "0.32"

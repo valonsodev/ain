@@ -47,7 +47,11 @@ impl CompositorHandler for App {
             return;
         }
 
-        self.scale = u32::try_from(new_factor.max(1)).unwrap_or(1);
+        let new_scale = u32::try_from(new_factor.max(1)).unwrap_or(1);
+        if new_scale == self.scale {
+            return;
+        }
+        self.scale = new_scale;
         let _ = layer.set_buffer_scale(self.scale);
         let (buffer_w, buffer_h) = self.buffer_size();
         if let Some(r) = self.renderer.as_mut() {
@@ -305,9 +309,12 @@ impl PointerHandler for App {
         events: &[PointerEvent],
     ) {
         use PointerEventKind::*;
+        if self.layer.is_none() {
+            return;
+        }
         for event in events {
             let Some(layer) = self.layer.as_ref() else {
-                continue;
+                break;
             };
             if &event.surface != layer.wl_surface() {
                 continue;
@@ -331,8 +338,7 @@ impl PointerHandler for App {
                     }
                 }
                 Motion { time } => {
-                    if self.view.path_active {
-                        self.add_path_point(x, y, time);
+                    if self.view.path_active && self.add_path_point(x, y, time) {
                         self.needs_redraw = true;
                     }
 
@@ -340,12 +346,17 @@ impl PointerHandler for App {
                         let scale = self.scale as f32;
                         let dx = (x - self.view.drag_last_x) as f32 * scale;
                         let dy = (y - self.view.drag_last_y) as f32 * scale;
+                        let old_pan = (self.view.pan_x, self.view.pan_y);
                         self.view.pan_x += dx;
                         self.view.pan_y += dy;
                         self.clamp_pan();
                         self.view.drag_last_x = x;
                         self.view.drag_last_y = y;
-                        self.needs_redraw = true;
+                        if (self.view.pan_x, self.view.pan_y) != old_pan
+                            || (self.view.ctrl_held && mouse_changed)
+                        {
+                            self.needs_redraw = true;
+                        }
                     } else if self.view.ctrl_held && mouse_changed {
                         self.needs_redraw = true;
                     }
@@ -367,26 +378,21 @@ impl PointerHandler for App {
                             let _ = p.set_cursor(conn, CursorIcon::Grabbing);
                         }
                     } else if button == BTN_RIGHT {
-                        self.view.path_active = true;
-                        self.view.redo_paths.clear();
-                        self.view.push_path(Vec::new());
-                        self.view.stroke_filter.reset();
+                        self.view.begin_path();
                         self.add_path_point(x, y, time);
+                    }
+                    if self.view.ctrl_held && mouse_changed {
                         self.needs_redraw = true;
                     }
                 }
                 Release { button, .. } => {
-                    if button == BTN_LEFT {
+                    if button == BTN_LEFT && self.view.dragging {
                         self.view.dragging = false;
                         if let Some(p) = self.pointer.as_ref() {
                             let _ = p.set_cursor(conn, CursorIcon::ZoomIn);
                         }
-                    } else if button == BTN_RIGHT {
-                        self.view.path_active = false;
-                        if matches!(self.view.paths.last(), Some(path) if path.len() < 2) {
-                            self.view.pop_path();
-                        }
-                        self.needs_redraw = true;
+                    } else if button == BTN_RIGHT && self.view.path_active {
+                        self.view.commit_active_path(true);
                     }
                 }
                 Axis { vertical, .. } => {
@@ -404,9 +410,21 @@ impl PointerHandler for App {
                         // roughly the same range as wheel notches.
                         (vertical.absolute as f32) / 10.0
                     };
+                    if v == 0.0 {
+                        if self.view.ctrl_held && mouse_changed {
+                            self.needs_redraw = true;
+                        }
+                        continue;
+                    }
                     let step = -v * 0.05_f32;
                     let factor = (1.0_f32 + step).clamp(0.2, 5.0);
                     let new_zoom = (self.view.zoom * factor).clamp(0.05, 80.0);
+                    if new_zoom == self.view.zoom {
+                        if self.view.ctrl_held && mouse_changed {
+                            self.needs_redraw = true;
+                        }
+                        continue;
+                    }
                     let actual = new_zoom / self.view.zoom;
 
                     let scale = self.scale as f32;

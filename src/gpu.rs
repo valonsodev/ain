@@ -1,8 +1,9 @@
 //! GPU rendering: EGL context bound to a Wayland surface.
 //!
 //! The screenshot, zoom/pan and spotlight are drawn by a single fullscreen
-//! triangle shader. Annotation paths are drawn on top as anti-aliased
-//! triangle strips streamed into a vertex buffer each frame.
+//! triangle shader. Annotation paths are tessellated once in source space into
+//! persistent GPU buffers and transformed by zoom/pan/half-width in the vertex
+//! shader.
 
 use std::ffi::c_void;
 
@@ -11,10 +12,20 @@ use khronos_egl as egl;
 use wayland_client::{Proxy, protocol::wl_surface::WlSurface};
 use wayland_egl::WlEglSurface;
 
+use crate::stroke::STROKE_FLOATS_PER_VERTEX;
+
 const VERT_SRC: &str = include_str!("shaders/highlight.vert");
 const FRAG_SRC: &str = include_str!("shaders/highlight.frag");
 const PATH_VERT_SRC: &str = include_str!("shaders/path.vert");
 const PATH_FRAG_SRC: &str = include_str!("shaders/path.frag");
+
+/// Immutable visual style configured from CLI options at startup.
+#[derive(Clone, Copy)]
+pub struct StaticStyle {
+    pub background: [f32; 4],
+    pub line_color: [f32; 4],
+    pub spotlight_floor: f32,
+}
 
 pub struct RenderParams<'a> {
     pub surface_size: (u32, u32),
@@ -22,15 +33,13 @@ pub struct RenderParams<'a> {
     pub zoom: f32,
     pub mouse: (f32, f32),
     pub spotlight: bool,
-    pub background: [f32; 4],
     pub spotlight_radius: f32,
     pub spotlight_feather: f32,
-    pub spotlight_floor: f32,
-    /// Interleaved triangle-strip vertices per stroke: `[x, y, side, ...]`,
-    /// with `side = ±1` flagging the two edges of the stroke. Empty or
-    /// fewer than 4 vertices is a no-op.
-    pub path_strokes: &'a [&'a [f32]],
-    pub line_color: [f32; 4],
+    pub path_half_width: f32,
+    /// `(first_vertex, vertex_count)` ranges inside the committed stroke VBO.
+    pub committed_ranges: &'a [(i32, i32)],
+    /// Vertex count in the active (currently being drawn) stroke VBO.
+    pub active_vertex_count: i32,
 }
 
 /// How the captured pixels differ from plain top-down RGBA.
@@ -55,12 +64,17 @@ pub struct Renderer {
     program: glow::Program,
     vao: glow::VertexArray,
     path_program: glow::Program,
-    path_vao: glow::VertexArray,
-    path_vbo: glow::Buffer,
+    committed_vao: glow::VertexArray,
+    committed_vbo: glow::Buffer,
+    committed_vbo_cap_floats: usize,
+    active_vao: glow::VertexArray,
+    active_vbo: glow::Buffer,
     texture: Option<glow::Texture>,
-    tex_w: u32,
-    tex_h: u32,
-    layout: TexLayout,
+
+    surface_size: (u32, u32),
+    highlight_size_dirty: bool,
+    path_size_dirty: bool,
+    spotlight_rf: Option<(f32, f32)>,
 
     u_surface_size: glow::UniformLocation,
     u_has_tex: glow::UniformLocation,
@@ -69,15 +83,14 @@ pub struct Renderer {
     u_zoom: glow::UniformLocation,
     u_mouse: glow::UniformLocation,
     u_spotlight: glow::UniformLocation,
-    u_spotlight_radius: glow::UniformLocation,
-    u_spotlight_feather: glow::UniformLocation,
-    u_spotlight_floor: glow::UniformLocation,
-    u_swap_rb: glow::UniformLocation,
+    u_spotlight_geom: glow::UniformLocation,
+    u_spotlight_r_over_f: glow::UniformLocation,
     u_flip_y: glow::UniformLocation,
-    u_bg: glow::UniformLocation,
 
-    u_path_surface_size: glow::UniformLocation,
-    u_path_color: glow::UniformLocation,
+    u_path_ndc_scale: glow::UniformLocation,
+    u_path_pan: glow::UniformLocation,
+    u_path_zoom: glow::UniformLocation,
+    u_path_half_width: glow::UniformLocation,
 }
 
 impl Renderer {
@@ -86,6 +99,7 @@ impl Renderer {
         surface: &WlSurface,
         width: u32,
         height: u32,
+        style: StaticStyle,
     ) -> Result<Self, String> {
         let egl = egl::Instance::new(egl::Static);
 
@@ -154,30 +168,51 @@ impl Renderer {
                 .map_err(|e| format!("create_vertex_array: {e}"))?
         };
         unsafe {
+            gl.viewport(0, 0, width as i32, height as i32);
             gl.use_program(Some(program));
             gl.bind_vertex_array(Some(vao));
             gl.active_texture(glow::TEXTURE0);
             gl.uniform_1_i32(Some(&locs.u_tex), 0);
+            gl.uniform_1_f32(Some(&locs.u_has_tex), 0.0);
+            gl.uniform_2_f32(Some(&locs.u_tex_size), 1.0, 1.0);
+            gl.uniform_1_f32(Some(&locs.u_flip_y), 0.0);
+            gl.uniform_2_f32(Some(&locs.u_surface_size), width as f32, height as f32);
+            gl.uniform_4_f32(
+                Some(&locs.u_bg),
+                style.background[0],
+                style.background[1],
+                style.background[2],
+                style.background[3],
+            );
+            gl.uniform_1_f32(Some(&locs.u_spotlight_floor), style.spotlight_floor);
+            gl.uniform_3_f32(
+                Some(&locs.u_spotlight_outside_tint),
+                style.spotlight_floor * 0.956,
+                style.spotlight_floor * 0.9835,
+                style.spotlight_floor * 1.0385,
+            );
+            // Premultiplied "over" for strokes; see path.frag.
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
         }
 
         let (path_program, path_locs) = build_path_program(&gl)?;
-        let path_vao = unsafe {
-            gl.create_vertex_array()
-                .map_err(|e| format!("create path vertex array: {e}"))?
-        };
-        let path_vbo = unsafe {
-            gl.create_buffer()
-                .map_err(|e| format!("create path buffer: {e}"))?
-        };
+        let (committed_vao, committed_vbo) = create_stroke_vao(&gl)?;
+        let (active_vao, active_vbo) = create_stroke_vao(&gl)?;
         unsafe {
-            // Stroke vertices are interleaved (x, y, side): 3 floats / 12 bytes
-            // per vertex. Position in location 0, signed side in location 1.
-            gl.bind_vertex_array(Some(path_vao));
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(path_vbo));
-            gl.enable_vertex_attrib_array(0);
-            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 12, 0);
-            gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(1, 1, glow::FLOAT, false, 12, 8);
+            gl.use_program(Some(path_program));
+            let a = style.line_color[3];
+            gl.uniform_4_f32(
+                Some(&path_locs.u_color),
+                style.line_color[0] * a,
+                style.line_color[1] * a,
+                style.line_color[2] * a,
+                a,
+            );
+            gl.uniform_2_f32(
+                Some(&path_locs.u_ndc_scale),
+                2.0 / width.max(1) as f32,
+                2.0 / height.max(1) as f32,
+            );
             gl.bind_vertex_array(Some(vao));
         }
 
@@ -191,11 +226,16 @@ impl Renderer {
             program,
             vao,
             path_program,
-            path_vao,
-            path_vbo,
+            committed_vao,
+            committed_vbo,
+            committed_vbo_cap_floats: 0,
+            active_vao,
+            active_vbo,
             texture: None,
-            tex_w: 0,
-            tex_h: 0,
+            surface_size: (width, height),
+            highlight_size_dirty: false,
+            path_size_dirty: false,
+            spotlight_rf: None,
             u_surface_size: locs.u_surface_size,
             u_has_tex: locs.u_has_tex,
             u_tex_size: locs.u_tex_size,
@@ -203,15 +243,13 @@ impl Renderer {
             u_zoom: locs.u_zoom,
             u_mouse: locs.u_mouse,
             u_spotlight: locs.u_spotlight,
-            u_spotlight_radius: locs.u_spotlight_radius,
-            u_spotlight_feather: locs.u_spotlight_feather,
-            u_spotlight_floor: locs.u_spotlight_floor,
-            u_swap_rb: locs.u_swap_rb,
+            u_spotlight_geom: locs.u_spotlight_geom,
+            u_spotlight_r_over_f: locs.u_spotlight_r_over_f,
             u_flip_y: locs.u_flip_y,
-            u_bg: locs.u_bg,
-            u_path_surface_size: path_locs.u_surface_size,
-            u_path_color: path_locs.u_color,
-            layout: TexLayout::default(),
+            u_path_ndc_scale: path_locs.u_ndc_scale,
+            u_path_pan: path_locs.u_pan,
+            u_path_zoom: path_locs.u_zoom,
+            u_path_half_width: path_locs.u_half_width,
         })
     }
 
@@ -220,8 +258,8 @@ impl Renderer {
     }
 
     /// Upload (or replace) the screenshot texture. Bytes are uploaded as
-    /// 4-byte-per-pixel RGBA; channel order and Y orientation are taken from
-    /// `layout` and applied in the shader.
+    /// 4-byte-per-pixel RGBA; channel order is handled via GLES 3.0 texture
+    /// swizzle and Y orientation is applied in the vertex shader.
     pub fn upload_screenshot(
         &mut self,
         pixels: &[u8],
@@ -272,6 +310,21 @@ impl Renderer {
                 glow::TEXTURE_WRAP_T,
                 glow::CLAMP_TO_EDGE as i32,
             );
+            if layout.swap_rb {
+                self.gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_SWIZZLE_R,
+                    glow::BLUE as i32,
+                );
+                self.gl.tex_parameter_i32(
+                    glow::TEXTURE_2D,
+                    glow::TEXTURE_SWIZZLE_B,
+                    glow::RED as i32,
+                );
+            }
+            // Screenshots are always opaque (Xrgb/Xbgr alpha is undefined).
+            self.gl
+                .tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_A, glow::ONE as i32);
             // Stride in pixels (4 bytes per pixel) lets the compositor pad
             // rows; GLES3 supports UNPACK_ROW_LENGTH so we don't need to copy.
             let row_len_px = (stride_bytes / 4) as i32;
@@ -288,64 +341,133 @@ impl Renderer {
                 glow::PixelUnpackData::Slice(Some(pixels)),
             );
             self.gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+
+            self.gl.use_program(Some(self.program));
+            self.gl.uniform_1_f32(Some(&self.u_has_tex), 1.0);
+            self.gl.uniform_2_f32(
+                Some(&self.u_tex_size),
+                width.max(1) as f32,
+                height.max(1) as f32,
+            );
+            self.gl
+                .uniform_1_f32(Some(&self.u_flip_y), if layout.flip_y { 1.0 } else { 0.0 });
             self.texture = Some(tex);
-            self.tex_w = width;
-            self.tex_h = height;
-            self.layout = layout;
         }
         Ok(())
     }
 
-    pub fn render(&self, p: &RenderParams<'_>) {
+    /// Upload newly appended or replaced committed stroke vertices to the GPU.
+    /// `dirty_from` is the float index from which GPU memory may be stale.
+    pub fn sync_committed_paths(&mut self, vertices: &[f32], dirty_from: usize) {
+        if vertices.is_empty() {
+            return;
+        }
+        let dirty_from = dirty_from.min(vertices.len());
+        let needs_grow = vertices.len() > self.committed_vbo_cap_floats;
+        if !needs_grow && dirty_from >= vertices.len() {
+            return;
+        }
+
         unsafe {
             self.gl
-                .viewport(0, 0, p.surface_size.0 as i32, p.surface_size.1 as i32);
+                .bind_buffer(glow::ARRAY_BUFFER, Some(self.committed_vbo));
+            if needs_grow {
+                let new_cap = vertices
+                    .len()
+                    .checked_next_power_of_two()
+                    .unwrap_or(vertices.len())
+                    .max(self.committed_vbo_cap_floats.saturating_mul(2))
+                    .max(4096);
+                let Ok(cap_bytes) =
+                    i32::try_from(new_cap.saturating_mul(std::mem::size_of::<f32>()))
+                else {
+                    return;
+                };
+                self.gl
+                    .buffer_data_size(glow::ARRAY_BUFFER, cap_bytes, glow::DYNAMIC_DRAW);
+                self.gl.buffer_sub_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    0,
+                    f32_slice_as_bytes(vertices),
+                );
+                self.committed_vbo_cap_floats = new_cap;
+            } else {
+                let slice = &vertices[dirty_from..];
+                let Ok(byte_offset) =
+                    i32::try_from(dirty_from.saturating_mul(std::mem::size_of::<f32>()))
+                else {
+                    return;
+                };
+                self.gl.buffer_sub_data_u8_slice(
+                    glow::ARRAY_BUFFER,
+                    byte_offset,
+                    f32_slice_as_bytes(slice),
+                );
+            }
+        }
+    }
+
+    /// Stream the currently-drawn stroke into the dedicated active VBO.
+    pub fn upload_active_path(&mut self, vertices: &[f32]) {
+        if vertices.len() < 4 * STROKE_FLOATS_PER_VERTEX {
+            return;
+        }
+        unsafe {
+            self.gl
+                .bind_buffer(glow::ARRAY_BUFFER, Some(self.active_vbo));
+            self.gl.buffer_data_u8_slice(
+                glow::ARRAY_BUFFER,
+                f32_slice_as_bytes(vertices),
+                glow::STREAM_DRAW,
+            );
+        }
+    }
+
+    pub fn render(&mut self, p: &RenderParams<'_>) {
+        unsafe {
+            if p.surface_size != self.surface_size {
+                self.surface_size = p.surface_size;
+                self.gl
+                    .viewport(0, 0, p.surface_size.0 as i32, p.surface_size.1 as i32);
+                self.highlight_size_dirty = true;
+                self.path_size_dirty = true;
+            }
+
             self.gl.use_program(Some(self.program));
             self.gl.bind_vertex_array(Some(self.vao));
-            if let Some(tex) = self.texture {
-                self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+
+            if self.highlight_size_dirty {
+                self.gl.uniform_2_f32(
+                    Some(&self.u_surface_size),
+                    p.surface_size.0 as f32,
+                    p.surface_size.1 as f32,
+                );
+                self.highlight_size_dirty = false;
             }
-            self.gl.uniform_1_f32(
-                Some(&self.u_has_tex),
-                if self.texture.is_some() { 1.0 } else { 0.0 },
-            );
-            self.gl.uniform_2_f32(
-                Some(&self.u_surface_size),
-                p.surface_size.0 as f32,
-                p.surface_size.1 as f32,
-            );
-            self.gl.uniform_2_f32(
-                Some(&self.u_tex_size),
-                self.tex_w.max(1) as f32,
-                self.tex_h.max(1) as f32,
-            );
             self.gl.uniform_2_f32(Some(&self.u_pan), p.pan.0, p.pan.1);
             self.gl.uniform_1_f32(Some(&self.u_zoom), p.zoom);
             self.gl
-                .uniform_2_f32(Some(&self.u_mouse), p.mouse.0, p.mouse.1);
-            self.gl
                 .uniform_1_f32(Some(&self.u_spotlight), if p.spotlight { 1.0 } else { 0.0 });
-            self.gl
-                .uniform_1_f32(Some(&self.u_spotlight_radius), p.spotlight_radius);
-            self.gl
-                .uniform_1_f32(Some(&self.u_spotlight_feather), p.spotlight_feather);
-            self.gl
-                .uniform_1_f32(Some(&self.u_spotlight_floor), p.spotlight_floor);
-            self.gl.uniform_1_f32(
-                Some(&self.u_swap_rb),
-                if self.layout.swap_rb { 1.0 } else { 0.0 },
-            );
-            self.gl.uniform_1_f32(
-                Some(&self.u_flip_y),
-                if self.layout.flip_y { 1.0 } else { 0.0 },
-            );
-            self.gl.uniform_4_f32(
-                Some(&self.u_bg),
-                p.background[0],
-                p.background[1],
-                p.background[2],
-                p.background[3],
-            );
+            if p.spotlight {
+                self.gl
+                    .uniform_2_f32(Some(&self.u_mouse), p.mouse.0, p.mouse.1);
+                let rf = (p.spotlight_radius, p.spotlight_feather);
+                if self.spotlight_rf != Some(rf) {
+                    let r = p.spotlight_radius.max(1e-6);
+                    let f = p.spotlight_feather.max(1.0);
+                    let outer = r + f;
+                    self.gl.uniform_4_f32(
+                        Some(&self.u_spotlight_geom),
+                        r * r,
+                        outer * outer,
+                        1.0 / r,
+                        1.0 / f,
+                    );
+                    self.gl
+                        .uniform_1_f32(Some(&self.u_spotlight_r_over_f), r / f);
+                    self.spotlight_rf = Some(rf);
+                }
+            }
             self.gl.draw_arrays(glow::TRIANGLES, 0, 3);
         }
 
@@ -356,46 +478,42 @@ impl Renderer {
         }
     }
 
-    fn render_paths(&self, p: &RenderParams<'_>) {
-        // 3 floats / vertex, triangle-strip needs >= 4 vertices (12 floats).
-        if p.path_strokes.iter().all(|stroke| stroke.len() < 12) {
+    fn render_paths(&mut self, p: &RenderParams<'_>) {
+        let has_committed = p.committed_ranges.iter().any(|&(_, count)| count >= 4);
+        let has_active = p.active_vertex_count >= 4;
+        if !has_committed && !has_active {
             return;
         }
 
         unsafe {
             self.gl.use_program(Some(self.path_program));
-            self.gl.bind_vertex_array(Some(self.path_vao));
-            self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.path_vbo));
-            self.gl.uniform_2_f32(
-                Some(&self.u_path_surface_size),
-                p.surface_size.0 as f32,
-                p.surface_size.1 as f32,
-            );
-            self.gl.uniform_4_f32(
-                Some(&self.u_path_color),
-                p.line_color[0],
-                p.line_color[1],
-                p.line_color[2],
-                p.line_color[3],
-            );
-            self.gl.enable(glow::BLEND);
-            // Premultiplied "over"; see path.frag.
-            self.gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-
-            for &stroke in p.path_strokes {
-                let vertex_count = stroke.len() / 3;
-                if vertex_count < 4 {
-                    continue;
-                }
-
-                let bytes = std::slice::from_raw_parts(
-                    stroke.as_ptr() as *const u8,
-                    std::mem::size_of_val(stroke),
+            if self.path_size_dirty {
+                self.gl.uniform_2_f32(
+                    Some(&self.u_path_ndc_scale),
+                    2.0 / p.surface_size.0.max(1) as f32,
+                    2.0 / p.surface_size.1.max(1) as f32,
                 );
+                self.path_size_dirty = false;
+            }
+            self.gl
+                .uniform_2_f32(Some(&self.u_path_pan), p.pan.0, p.pan.1);
+            self.gl.uniform_1_f32(Some(&self.u_path_zoom), p.zoom);
+            self.gl
+                .uniform_1_f32(Some(&self.u_path_half_width), p.path_half_width);
+            self.gl.enable(glow::BLEND);
+
+            if has_committed {
+                self.gl.bind_vertex_array(Some(self.committed_vao));
+                for &(start, count) in p.committed_ranges {
+                    if count >= 4 {
+                        self.gl.draw_arrays(glow::TRIANGLE_STRIP, start, count);
+                    }
+                }
+            }
+            if has_active {
+                self.gl.bind_vertex_array(Some(self.active_vao));
                 self.gl
-                    .buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
-                self.gl
-                    .draw_arrays(glow::TRIANGLE_STRIP, 0, vertex_count as i32);
+                    .draw_arrays(glow::TRIANGLE_STRIP, 0, p.active_vertex_count);
             }
 
             self.gl.disable(glow::BLEND);
@@ -409,8 +527,10 @@ impl Drop for Renderer {
             if let Some(t) = self.texture.take() {
                 self.gl.delete_texture(t);
             }
-            self.gl.delete_buffer(self.path_vbo);
-            self.gl.delete_vertex_array(self.path_vao);
+            self.gl.delete_buffer(self.active_vbo);
+            self.gl.delete_vertex_array(self.active_vao);
+            self.gl.delete_buffer(self.committed_vbo);
+            self.gl.delete_vertex_array(self.committed_vao);
             self.gl.delete_program(self.path_program);
             self.gl.delete_vertex_array(self.vao);
             self.gl.delete_program(self.program);
@@ -418,7 +538,37 @@ impl Drop for Renderer {
         let _ = self.egl.make_current(self.display, None, None, None);
         let _ = self.egl.destroy_surface(self.display, self.egl_surface);
         let _ = self.egl.destroy_context(self.display, self.context);
+        let _ = self.egl.terminate(self.display);
     }
+}
+
+fn create_stroke_vao(gl: &glow::Context) -> Result<(glow::VertexArray, glow::Buffer), String> {
+    let vao = unsafe {
+        gl.create_vertex_array()
+            .map_err(|e| format!("create path vertex array: {e}"))?
+    };
+    let vbo = unsafe {
+        gl.create_buffer()
+            .map_err(|e| format!("create path buffer: {e}"))?
+    };
+    let stride = (STROKE_FLOATS_PER_VERTEX * std::mem::size_of::<f32>()) as i32;
+    unsafe {
+        // Stroke vertices are interleaved (x, y, ox, oy, side): 5 floats / 20 bytes
+        // per vertex. Source position at 0, unit miter offset at 1, side at 2.
+        gl.bind_vertex_array(Some(vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+        gl.enable_vertex_attrib_array(0);
+        gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, stride, 0);
+        gl.enable_vertex_attrib_array(1);
+        gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, stride, 8);
+        gl.enable_vertex_attrib_array(2);
+        gl.vertex_attrib_pointer_f32(2, 1, glow::FLOAT, false, stride, 16);
+    }
+    Ok((vao, vbo))
+}
+
+fn f32_slice_as_bytes(slice: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
 }
 
 struct UniformLocs {
@@ -430,16 +580,19 @@ struct UniformLocs {
     u_zoom: glow::UniformLocation,
     u_mouse: glow::UniformLocation,
     u_spotlight: glow::UniformLocation,
-    u_spotlight_radius: glow::UniformLocation,
-    u_spotlight_feather: glow::UniformLocation,
+    u_spotlight_geom: glow::UniformLocation,
+    u_spotlight_r_over_f: glow::UniformLocation,
     u_spotlight_floor: glow::UniformLocation,
-    u_swap_rb: glow::UniformLocation,
+    u_spotlight_outside_tint: glow::UniformLocation,
     u_flip_y: glow::UniformLocation,
     u_bg: glow::UniformLocation,
 }
 
 struct PathLocs {
-    u_surface_size: glow::UniformLocation,
+    u_ndc_scale: glow::UniformLocation,
+    u_pan: glow::UniformLocation,
+    u_zoom: glow::UniformLocation,
+    u_half_width: glow::UniformLocation,
     u_color: glow::UniformLocation,
 }
 
@@ -456,10 +609,10 @@ fn build_program(gl: &glow::Context) -> Result<(glow::Program, UniformLocs), Str
         u_zoom: get("u_zoom")?,
         u_mouse: get("u_mouse")?,
         u_spotlight: get("u_spotlight")?,
-        u_spotlight_radius: get("u_spotlight_radius")?,
-        u_spotlight_feather: get("u_spotlight_feather")?,
+        u_spotlight_geom: get("u_spotlight_geom")?,
+        u_spotlight_r_over_f: get("u_spotlight_r_over_f")?,
         u_spotlight_floor: get("u_spotlight_floor")?,
-        u_swap_rb: get("u_swap_rb")?,
+        u_spotlight_outside_tint: get("u_spotlight_outside_tint")?,
         u_flip_y: get("u_flip_y")?,
         u_bg: get("u_bg")?,
     };
@@ -472,7 +625,10 @@ fn build_path_program(gl: &glow::Context) -> Result<(glow::Program, PathLocs), S
     Ok((
         program,
         PathLocs {
-            u_surface_size: get("u_surface_size")?,
+            u_ndc_scale: get("u_ndc_scale")?,
+            u_pan: get("u_pan")?,
+            u_zoom: get("u_zoom")?,
+            u_half_width: get("u_half_width")?,
             u_color: get("u_color")?,
         },
     ))
