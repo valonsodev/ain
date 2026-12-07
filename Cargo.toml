@@ -1,0 +1,25 @@
+[package]
+name = "ain"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Instant screen zoom, pan, spotlight and annotation overlay for wlroots-based Wayland compositors"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/OWNER/ain"
+readme = "README.md"
+keywords = ["wayland", "wlroots", "zoom", "screenshot", "annotation"]
+categories = ["command-line-utilities", "graphics", "multimedia::images"]
+include = ["/src", "/README.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+[dependencies]
+smithay-client-toolkit = "0.20"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-egl = "0.32"
+khronos-egl = { version = "6.0", features = ["static"] }
+glow = "0.16"
+clap = { version = "4.6.1", features = ["derive"] }
+anyhow = "1.0.102"
+
+[profile.release]
+lto = "thin"
