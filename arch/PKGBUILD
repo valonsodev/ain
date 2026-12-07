@@ -1,0 +1,40 @@
+# Maintainer: valonsodev
+
+pkgname=ain
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Instant screen zoom, pan, spotlight and annotation overlay for Wayland'
+arch=('x86_64' 'aarch64')
+url='https://github.com/valonsodev/ain'
+license=('MIT OR Apache-2.0')
+depends=('gcc-libs' 'glibc' 'libglvnd' 'libxkbcommon' 'wayland')
+makedepends=('cargo' 'git' 'pkgconf')
+source=("$pkgname::git+file://${startdir%/*}")
+b2sums=('SKIP')
+
+prepare() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target host-tuple
+}
+
+build() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --all-features
+}
+
+check() {
+  cd "$pkgname"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --all-features
+}
+
+package() {
+  cd "$pkgname"
+  install -Dm0755 -t "$pkgdir/usr/bin/" "target/release/$pkgname"
+  install -Dm0644 -t "$pkgdir/usr/share/doc/$pkgname/" README.md
+  install -Dm0644 -t "$pkgdir/usr/share/licenses/$pkgname/" LICENSE-MIT
+}
